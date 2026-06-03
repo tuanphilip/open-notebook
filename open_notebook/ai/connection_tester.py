@@ -266,6 +266,17 @@ async def test_individual_model(model) -> Tuple[bool, str]:
     from open_notebook.ai.models import ModelManager
 
     try:
+        if model.type == "video_understanding":
+            from open_notebook.multimodal.registry import (
+                get_video_understanding_provider,
+            )
+
+            provider = await get_video_understanding_provider(model)
+            success, message = await provider.test_connection()
+            if success:
+                return True, message
+            return False, message
+
         manager = ModelManager()
         esp_model = await manager.get_model(model.id)
 
