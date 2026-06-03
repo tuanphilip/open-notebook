@@ -63,12 +63,11 @@ __all__ = [
     "generate_embeddings",
     "mean_pool_embeddings",
     # Text utils
+    "clean_thinking_content",
+    "parse_thinking_content",
     "remove_non_ascii",
     "remove_non_printable",
-    "parse_thinking_content",
-    "clean_thinking_content",
     # Token utils
-    "token_count",
     "DEFAULT_CONTEXT_LIMIT",
     "SAFETY_BUFFER",
     "batch_by_token_limit",
@@ -78,6 +77,7 @@ __all__ = [
     "is_context_limit_error",
     "parse_context_limit_error",
     "token_cost",
+    "token_count",
     # Version utils
     "compare_versions",
     "get_installed_version",
