@@ -18,38 +18,16 @@ import numpy as np
 from loguru import logger
 
 from .chunking import CHUNK_SIZE, ContentType, chunk_text
-from .token_utils import token_count
-
-
-def _get_embedding_batch_size() -> int:
-    """
-    Read the embedding batch size from the environment.
-
-    This is intentionally configurable because provider limits vary widely, and
-    CPU-only local embedding endpoints often need smaller batches than cloud APIs.
-    """
-    raw = os.getenv("OPEN_NOTEBOOK_EMBEDDING_BATCH_SIZE", "50").strip()
-    try:
-        value = int(raw)
-        if value < 1:
-            raise ValueError
-        return value
-    except ValueError:
-        logger.warning(
-            "Invalid OPEN_NOTEBOOK_EMBEDDING_BATCH_SIZE='{}'; falling back to 50",
-            raw,
-        )
-        return 50
-
-
-EMBEDDING_BATCH_SIZE = _get_embedding_batch_size()
-EMBEDDING_MAX_RETRIES = 3
-EMBEDDING_RETRY_DELAY = 2  # seconds
-
-# Lazy import to avoid circular dependency:
-# utils -> embedding -> models -> key_provider -> provider_config -> utils
-if TYPE_CHECKING:
-    from open_notebook.ai.models import ModelManager
+from .token_utils import (
+    DEFAULT_CONTEXT_LIMIT,
+    SAFETY_BUFFER,
+    batch_by_token_limit,
+    calculate_batch_token_limit,
+    get_context_limit_from_error,
+    is_context_limit_error,
+    parse_context_limit_error,
+    token_count,
+)
 
 
 async def mean_pool_embeddings(embeddings: List[List[float]]) -> List[float]:
@@ -112,11 +90,12 @@ async def generate_embeddings(
     texts: List[str], command_id: Optional[str] = None
 ) -> List[List[float]]:
     """
-    Generate embeddings for multiple texts with automatic batching and retry.
+    Generate embeddings with automatic retry and batching on context errors.
 
-    Texts are split into batches of EMBEDDING_BATCH_SIZE to avoid exceeding
-    provider payload limits. Each batch is retried up to EMBEDDING_MAX_RETRIES
-    times on transient failures.
+    Strategy:
+    1. Try embedding all texts in one call (optimistic)
+    2. On context limit error, parse the limit from the error
+    3. Re-batch based on extracted limit and retry
 
     Args:
         texts: List of text strings to embed
@@ -126,8 +105,8 @@ async def generate_embeddings(
         List of embedding vectors, one per input text
 
     Raises:
-        ValueError: If no embedding model is configured
-        RuntimeError: If embedding generation fails
+        ValueError: If no embedding model configured
+        RuntimeError: If embedding fails after retries
     """
     if not texts:
         return []
@@ -168,42 +147,110 @@ async def generate_embeddings(
         lambda: _get_size_metrics()[3],
     )
 
-    all_embeddings: List[List[float]] = []
-    total_batches = (len(texts) + EMBEDDING_BATCH_SIZE - 1) // EMBEDDING_BATCH_SIZE
+    # Optimistic: try all at once
+    try:
+        embeddings = await embedding_model.aembed(texts)
+        logger.debug(f"Generated {len(embeddings)} embeddings in single batch")
+        return embeddings
+    except Exception as e:
+        cmd_context = f" (command: {command_id})" if command_id else ""
 
-    for batch_idx in range(total_batches):
-        start = batch_idx * EMBEDDING_BATCH_SIZE
-        end = start + EMBEDDING_BATCH_SIZE
-        batch = texts[start:end]
+        if not is_context_limit_error(e):
+            # Log at debug level - the calling command will log at appropriate level
+            logger.debug(
+                f"Embedding API error using model '{model_name}' "
+                f"for {len(texts)} texts (sizes: {min(text_sizes)}-{max(text_sizes)} chars)"
+                f"{cmd_context}: {e}"
+            )
+            raise RuntimeError(
+                f"Failed to generate embeddings using model '{model_name}': {e}"
+            ) from e
 
-        for attempt in range(1, EMBEDDING_MAX_RETRIES + 1):
-            try:
-                batch_embeddings = await embedding_model.aembed(batch)
-                all_embeddings.extend(batch_embeddings)
-                break
-            except Exception as e:
-                cmd_context = f" (command: {command_id})" if command_id else ""
-                if attempt < EMBEDDING_MAX_RETRIES:
-                    logger.debug(
-                        f"Embedding batch {batch_idx + 1}/{total_batches} "
-                        f"attempt {attempt}/{EMBEDDING_MAX_RETRIES} failed "
-                        f"using model '{model_name}'{cmd_context}: {e}. Retrying..."
-                    )
-                    await asyncio.sleep(EMBEDDING_RETRY_DELAY)
-                else:
-                    logger.debug(
-                        f"Embedding batch {batch_idx + 1}/{total_batches} "
-                        f"failed after {EMBEDDING_MAX_RETRIES} attempts "
-                        f"using model '{model_name}'{cmd_context}: {e}"
-                    )
-                    raise RuntimeError(
-                        f"Failed to generate embeddings using model '{model_name}' "
-                        f"(batch {batch_idx + 1}/{total_batches}, "
-                        f"{len(batch)} texts): {e}"
-                    ) from e
+        # Parse error to get limit info using centralized helper
+        tokens_sent, context_limit = get_context_limit_from_error(e, DEFAULT_CONTEXT_LIMIT)
+        if tokens_sent:
+            logger.info(
+                f"Context limit error using model '{model_name}'{cmd_context}: "
+                f"{tokens_sent} tokens sent, limit is {context_limit}. Retrying with batching."
+            )
+        else:
+            tokens_sent = sum(token_count(t) for t in texts)
+            logger.warning(
+                f"Could not parse token count from error{cmd_context}, using limit {context_limit}. "
+                f"Estimated {tokens_sent} tokens in {len(texts)} texts."
+            )
 
-    logger.debug(f"Generated {len(all_embeddings)} embeddings in {total_batches} batch(es)")
+        # Calculate batch size
+        if not tokens_sent:
+            tokens_sent = sum(token_count(t) for t in texts)
+
+        batch_limit = calculate_batch_token_limit(
+            tokens_sent, context_limit, len(texts)
+        )
+        logger.info(f"Batching with token limit {batch_limit}")
+
+        # Retry with batching
+        return await _generate_embeddings_batched(
+            embedding_model, texts, batch_limit
+        )
+
+
+async def _generate_embeddings_batched(
+    model, texts: List[str], token_limit: int
+) -> List[List[float]]:
+    """Generate embeddings in batches with adaptive retry."""
+    all_embeddings = []
+
+    for i, batch in enumerate(batch_by_token_limit(texts, token_limit)):
+        logger.debug(f"Processing batch {i+1}: {len(batch)} texts")
+        try:
+            batch_embeddings = await _embed_with_adaptive_retry(
+                model, batch, token_limit
+            )
+            all_embeddings.extend(batch_embeddings)
+        except Exception as e:
+            logger.error(f"Batch {i+1} failed: {e}")
+            raise RuntimeError(f"Failed to embed batch {i+1}: {e}") from e
+
+    logger.debug(f"Generated {len(all_embeddings)} embeddings in batches")
     return all_embeddings
+
+
+async def _embed_with_adaptive_retry(
+    model, texts: List[str], token_limit: int, max_splits: int = 3
+) -> List[List[float]]:
+    """
+    Embed texts with adaptive splitting on context errors.
+
+    If a batch still fails, splits in half and retries recursively.
+    """
+    try:
+        return await model.aembed(texts)
+    except Exception as e:
+        if not is_context_limit_error(e) or len(texts) == 1 or max_splits <= 0:
+            raise
+
+        # Try to parse a more specific limit from this error
+        parsed = parse_context_limit_error(e)
+        if parsed and parsed[1]:
+            new_limit = int(parsed[1] * SAFETY_BUFFER)
+            if new_limit < token_limit:
+                token_limit = new_limit
+                logger.info(f"Adjusted batch limit to {token_limit} from error")
+
+        logger.warning(
+            f"Batch of {len(texts)} texts still too large, "
+            f"splitting (retries left: {max_splits})"
+        )
+
+        mid = len(texts) // 2
+        first = await _embed_with_adaptive_retry(
+            model, texts[:mid], token_limit, max_splits - 1
+        )
+        second = await _embed_with_adaptive_retry(
+            model, texts[mid:], token_limit, max_splits - 1
+        )
+        return first + second
 
 
 async def generate_embedding(

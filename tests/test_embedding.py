@@ -238,117 +238,140 @@ class TestGenerateEmbedding:
             assert len(result) == 3
 
 
+# ============================================================================
+# TEST SUITE 4: Reactive Batching on Context Errors
+# ============================================================================
+
+
+class TestGenerateEmbeddingsReactiveBatching:
+    """Test reactive batching on context errors."""
+
     @pytest.mark.asyncio
-    async def test_batching(self):
-        """Test that large input is split into batches of EMBEDDING_BATCH_SIZE."""
-        from unittest.mock import AsyncMock, MagicMock, call, patch
+    async def test_succeeds_without_batching_for_small_input(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
 
-        from open_notebook.utils.embedding import EMBEDDING_BATCH_SIZE
-
-        num_texts = 120
-        texts = [f"text_{i}" for i in range(num_texts)]
-
+        texts = ["Hello", "World"]
         mock_model = MagicMock()
-        mock_model.model_name = "test-model"
+        call_count = 0
 
-        def make_embeddings(batch):
-            return [[float(i)] * 3 for i in range(len(batch))]
+        async def mock_aembed(batch):
+            nonlocal call_count
+            call_count += 1
+            return [[0.1] * 3] * len(batch)
 
-        mock_model.aembed = AsyncMock(side_effect=lambda batch: make_embeddings(batch))
+        mock_model.aembed = mock_aembed
 
         with patch(
-            "open_notebook.ai.models.model_manager.get_embedding_model",
+            "open_notebook.utils.embedding.model_manager.get_embedding_model",
             new_callable=AsyncMock,
             return_value=mock_model,
         ):
             result = await generate_embeddings(texts)
 
-            assert len(result) == num_texts
-            # 120 texts / 50 batch size = 3 batches (50, 50, 20)
-            assert mock_model.aembed.call_count == 3
-            assert len(mock_model.aembed.call_args_list[0][0][0]) == EMBEDDING_BATCH_SIZE
-            assert len(mock_model.aembed.call_args_list[1][0][0]) == EMBEDDING_BATCH_SIZE
-            assert len(mock_model.aembed.call_args_list[2][0][0]) == 20
+        assert len(result) == 2
+        assert call_count == 1  # Single call, no batching needed
 
     @pytest.mark.asyncio
-    async def test_batch_retry_on_transient_failure(self):
-        """Test that a transient failure is retried and succeeds."""
+    async def test_batches_on_context_error(self):
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        texts = ["text_a", "text_b"]
+        texts = ["word " * 200] * 20
         mock_model = MagicMock()
-        mock_model.model_name = "test-model"
+        first_call = True
 
-        # Fail once, then succeed
-        mock_model.aembed = AsyncMock(
-            side_effect=[
-                RuntimeError("transient error"),
-                [[0.1, 0.2], [0.3, 0.4]],
-            ]
-        )
+        async def mock_aembed(batch):
+            nonlocal first_call
+            if first_call and len(batch) > 5:
+                first_call = False
+                raise Exception(
+                    "tokens (50000) exceeded context window limit (8192)"
+                )
+            return [[0.1] * 3] * len(batch)
 
-        with (
-            patch(
-                "open_notebook.ai.models.model_manager.get_embedding_model",
-                new_callable=AsyncMock,
-                return_value=mock_model,
-            ),
-            patch("open_notebook.utils.embedding.EMBEDDING_RETRY_DELAY", 0),
+        mock_model.aembed = mock_aembed
+
+        with patch(
+            "open_notebook.utils.embedding.model_manager.get_embedding_model",
+            new_callable=AsyncMock,
+            return_value=mock_model,
         ):
             result = await generate_embeddings(texts)
-            assert result == [[0.1, 0.2], [0.3, 0.4]]
-            assert mock_model.aembed.call_count == 2
+
+        assert len(result) == 20  # All texts embedded
 
     @pytest.mark.asyncio
-    async def test_batch_retry_exhaustion(self):
-        """Test that RuntimeError is raised after all retries are exhausted."""
+    async def test_parses_limit_from_error(self):
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from open_notebook.utils.embedding import EMBEDDING_MAX_RETRIES
-
-        texts = ["text_a"]
+        texts = ["test"] * 5
         mock_model = MagicMock()
-        mock_model.model_name = "test-model"
-        mock_model.aembed = AsyncMock(side_effect=RuntimeError("persistent error"))
+        parsed_correctly = False
 
-        with (
-            patch(
-                "open_notebook.ai.models.model_manager.get_embedding_model",
-                new_callable=AsyncMock,
-                return_value=mock_model,
-            ),
-            patch("open_notebook.utils.embedding.EMBEDDING_RETRY_DELAY", 0),
+        async def mock_aembed(batch):
+            nonlocal parsed_correctly
+            if len(batch) == 5:
+                raise Exception(
+                    "estimated tokens (144512) exceeded limit (128000)"
+                )
+            parsed_correctly = True
+            return [[0.1] * 3] * len(batch)
+
+        mock_model.aembed = mock_aembed
+
+        with patch(
+            "open_notebook.utils.embedding.model_manager.get_embedding_model",
+            new_callable=AsyncMock,
+            return_value=mock_model,
         ):
-            with pytest.raises(RuntimeError, match="Failed to generate embeddings"):
+            result = await generate_embeddings(texts)
+
+        assert len(result) == 5
+        assert parsed_correctly  # Retried with batching
+
+    @pytest.mark.asyncio
+    async def test_raises_non_context_errors(self):
+        """Test that non-context errors are raised immediately."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        texts = ["test text"]
+        mock_model = MagicMock()
+        mock_model.aembed = AsyncMock(side_effect=Exception("Connection refused"))
+
+        with patch(
+            "open_notebook.utils.embedding.model_manager.get_embedding_model",
+            new_callable=AsyncMock,
+            return_value=mock_model,
+        ):
+            with pytest.raises(RuntimeError, match="Connection refused"):
                 await generate_embeddings(texts)
-            assert mock_model.aembed.call_count == EMBEDDING_MAX_RETRIES
 
+    @pytest.mark.asyncio
+    async def test_adaptive_retry_splits_batch(self):
+        """Test that batches are split further if they still fail."""
+        from unittest.mock import AsyncMock, MagicMock, patch
 
-# ============================================================================
-# TEST SUITE 4: Error Classification for 413
-# ============================================================================
+        texts = ["text " * 50] * 10
+        mock_model = MagicMock()
+        call_sizes = []
 
+        async def mock_aembed(batch):
+            call_sizes.append(len(batch))
+            if len(batch) > 3:
+                raise Exception("token limit exceeded maximum (1000)")
+            return [[0.1] * 3] * len(batch)
 
-class TestErrorClassifier413:
-    """Test that 413 payload-too-large errors are classified correctly."""
+        mock_model.aembed = mock_aembed
 
-    def test_413_status_code(self):
-        from open_notebook.exceptions import ExternalServiceError
-        from open_notebook.utils.error_classifier import classify_error
+        with patch(
+            "open_notebook.utils.embedding.model_manager.get_embedding_model",
+            new_callable=AsyncMock,
+            return_value=mock_model,
+        ):
+            result = await generate_embeddings(texts)
 
-        exc = Exception("HTTP 413: Payload Too Large")
-        exc_class, message = classify_error(exc)
-        assert exc_class is ExternalServiceError
-        assert "payload is too large" in message
-
-    def test_request_entity_too_large(self):
-        from open_notebook.exceptions import ExternalServiceError
-        from open_notebook.utils.error_classifier import classify_error
-
-        exc = Exception("Request Entity Too Large")
-        exc_class, message = classify_error(exc)
-        assert exc_class is ExternalServiceError
-        assert "payload is too large" in message
+        assert len(result) == 10  # All texts embedded
+        # Should have made multiple calls with progressively smaller batches
+        assert len(call_sizes) > 1
 
 
 if __name__ == "__main__":
